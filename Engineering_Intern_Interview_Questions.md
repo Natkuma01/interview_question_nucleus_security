@@ -129,6 +129,7 @@ import os
 import json
 import sqlite3
 import hashlib
+import hmac
 from flask import Flask, request
 
 app = Flask(__name__)
@@ -139,11 +140,11 @@ def get_db():
     return sqlite3.connect(DB_PATH)
 
 def verify(sig, body: bytes) -> bool:
-    # Vendor docs: SHA256(secret + body)
-    expected = hashlib.sha256(
-        (WEBHOOK_SECRET + body.decode("utf-8")).encode("utf-8")
-    ).hexdigest()
-    return expected == sig  # simple compare
+    # HMAC-SHA256 prevents length extension attacks unlike raw SHA256(secret + body)
+    expected = hmac.new(WEBHOOK_SECRET.encode("utf-8"), body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, sig)
+
+VALID_ROLES = {"user", "editor"}  # allowlist — prevents arbitrary role assignment from payload
 
 @app.post("/webhook")
 def webhook():
@@ -153,27 +154,43 @@ def webhook():
     if not verify(sig, raw):
         return ("bad sig", 401)
 
-    payload = json.loads(raw.decode("utf-8"))
+    try:
+        payload = json.loads(raw)  # json.loads accepts bytes directly (Python 3.6+)
+    except json.JSONDecodeError:
+        return ("invalid json", 400)
 
     # Example payload:
     # {"email":"a@b.com","role":"admin","metadata":{"source":"vendor"}}
-    email = payload.get("email", "")
-    role = payload.get("role", "user")
+    email = payload.get("email", "").strip()  # strip whitespace; default "" triggers validation below
+    if not email:
+        return ("missing email", 400)  # reject blank email to avoid ghost records
+
+    role = payload.get("role", "user")  # default to least-privilege role
+    if role not in VALID_ROLES:
+        return ("invalid role", 400)  # reject unknown roles — prevents privilege escalation
 
     db = get_db()
-    cur = db.cursor()
+    try:
+        cur = db.cursor()
 
-    # Store raw payload for auditing / debugging
-    cur.execute(
-        f"INSERT INTO webhook_audit(email, raw_json) VALUES ('{email}', '{raw.decode('utf-8')}')"
-    )
+        # Store raw payload for auditing / debugging
+        cur.execute(
+            "INSERT INTO webhook_audit(email, raw_json) VALUES (?, ?)",  # ? placeholders prevent SQL injection
+            (email, raw.decode("utf-8"))
+        )
 
-    # Upsert user
-    cur.execute(
-        f"INSERT INTO users(email, role) VALUES('{email}', '{role}')"
-    )
+        # Upsert user
+        cur.execute(
+            "INSERT INTO users(email, role) VALUES(?, ?) ON CONFLICT(email) DO UPDATE SET role=excluded.role",  # true upsert — no duplicates
+            (email, role)
+        )
 
-    db.commit()
+        db.commit()
+    except sqlite3.Error:
+        db.rollback()
+        return ("db error", 500)
+    finally:
+        db.close()
 
     return ("ok", 200)
 
